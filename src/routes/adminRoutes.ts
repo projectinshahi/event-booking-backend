@@ -9,11 +9,13 @@ import {
   updatePass,
   verifyCheckIn,
 } from '../controllers/adminController.js';
+import { liveStream } from '../lib/liveEvents.js';
 import { adminAuth } from '../middleware/adminAuth.js';
 
 // Mounted at /api/admin
 const router = Router();
 router.use(adminAuth);
+router.get('/events/stream', liveStream('admin'));
 router.get('/summary', getSummary);
 router.get('/bookings', listBookings);
 router.patch('/bookings/:bookingCode/mark-paid', markPaid);

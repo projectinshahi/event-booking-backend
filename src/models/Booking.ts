@@ -1,6 +1,7 @@
 import { Schema, model, type InferSchemaType } from 'mongoose';
 import { randomBytes } from 'node:crypto';
 import { sendPassEmail } from '../config/email.js';
+import { bookingsChanged } from '../lib/liveEvents.js';
 import { PASS_TIERS } from '../config/passes.js';
 
 export const FOCUS_AREAS = ['Relationships', 'Career & Life', 'Inner Peace', 'General'] as const;
@@ -52,6 +53,7 @@ export async function markPaid(filter: Record<string, unknown>, fields: Record<s
     { $set: { ...fields, paymentStatus: 'paid', paidAt: new Date(), qrToken: randomBytes(16).toString('hex') } },
     { returnDocument: 'after' },
   );
+  if (booking) bookingsChanged();
   if (booking) sendPassEmail(booking).catch((err) => console.error(`Pass email failed for ${booking.bookingCode}:`, err));
   return booking;
 }

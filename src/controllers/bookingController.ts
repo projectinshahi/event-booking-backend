@@ -15,6 +15,7 @@ import {
   seatsTakenByTier,
   type BookingDoc,
 } from '../models/Booking.js';
+import { bookingsChanged } from '../lib/liveEvents.js';
 
 // "+91 98765 43210", "098765 43210", "919876543210" -> "+919876543210"
 export const indianMobile = z
@@ -117,6 +118,7 @@ export async function createOrder(req: Request, res: Response) {
 
   if (input.paymentMode === 'pay_at_venue') {
     await booking.save();
+    bookingsChanged();
     const text = [
       `Hi! I've reserved a seat for the ${EVENT.name} (${EVENT.date}, ${EVENT.venue}).`,
       `Booking: ${booking.bookingCode}`,
@@ -142,6 +144,7 @@ export async function createOrder(req: Request, res: Response) {
   });
   booking.razorpayOrderId = order.id;
   await booking.save();
+  bookingsChanged(); // its seats are held for the checkout
 
   res.status(201).json({
     bookingCode: booking.bookingCode,

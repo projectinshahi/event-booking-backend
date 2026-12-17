@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { PASS_TIERS } from '../config/passes.js';
 import { Booking, PAYMENT_STATUSES, markPaid as recordPayment, seatsTakenByTier } from '../models/Booking.js';
 import { PassTier } from '../models/PassTier.js';
+import { broadcastLiveEvent } from '../lib/liveEvents.js';
 
 const ADMIN_FIELDS = '-razorpaySignature -__v';
 
@@ -101,7 +102,10 @@ export async function confirmCheckIn(req: Request, res: Response) {
   )
     .select(ADMIN_FIELDS)
     .lean();
-  if (booking) return res.json({ booking });
+  if (booking) {
+    broadcastLiveEvent('admin', 'checkin:updated');
+    return res.json({ booking });
+  }
 
   const current = await Booking.findOne({ bookingCode }).select(ADMIN_FIELDS).lean();
   if (!current) return res.status(404).json({ error: 'Booking not found' });
@@ -129,6 +133,7 @@ export async function undoCheckIn(req: Request, res: Response) {
     .select(ADMIN_FIELDS)
     .lean();
   if (!booking) return res.status(404).json({ error: 'Booking not found' });
+  broadcastLiveEvent('admin', 'checkin:updated');
   res.json({ booking });
 }
 
@@ -202,5 +207,6 @@ export async function updatePass(req: Request, res: Response) {
   // Existing bookings keep their price snapshot; only new orders see the change.
   const tier = await PassTier.findOneAndUpdate({ tierId }, { $set: update }, { returnDocument: 'after', runValidators: true }).lean();
   if (!tier) return res.status(404).json({ error: 'Pass tier not found (run npm run seed)' });
+  broadcastLiveEvent('both', 'passes:updated');
   res.json({ pass: tier });
 }

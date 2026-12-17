@@ -2,6 +2,7 @@ import type { Request, Response } from 'express';
 import { verifySignature } from '../config/razorpay.js';
 import { Booking, markBookingPaid } from '../models/Booking.js';
 import { WebhookLog } from '../models/WebhookLog.js';
+import { bookingsChanged } from '../lib/liveEvents.js';
 
 // req.body is the raw Buffer (express.raw is mounted on this route in server.ts).
 export async function razorpayWebhook(req: Request, res: Response) {
@@ -26,13 +27,15 @@ export async function razorpayWebhook(req: Request, res: Response) {
           paymentMethod: payment.method,
         });
         break;
-      case 'payment.failed':
+      case 'payment.failed': {
         // Only a pending booking can fail; a later successful retry on the same order still flips it to paid.
-        await Booking.updateOne(
+        const failed = await Booking.updateOne(
           { razorpayOrderId: payment.order_id, paymentStatus: 'pending' },
           { $set: { paymentStatus: 'failed', razorpayPaymentId: payment.id, paymentMethod: payment.method } },
         );
+        if (failed.modifiedCount) bookingsChanged(); // its held seats are free again
         break;
+      }
     }
   }
 

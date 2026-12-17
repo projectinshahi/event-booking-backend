@@ -3,6 +3,7 @@ import cors from 'cors';
 import mongoose from 'mongoose';
 import { ZodError } from 'zod';
 import { connectDB, disconnectDB } from './config/db.js';
+import { closeLiveStreams } from './lib/liveEvents.js';
 import { razorpayWebhook } from './controllers/webhookController.js';
 import { seedPassTiers } from './models/PassTier.js';
 import bookingRoutes from './routes/bookingRoutes.js';
@@ -29,7 +30,8 @@ app.disable('x-powered-by');
 // limits see the client IP rather than the balancer's.
 const trustProxy = process.env.TRUST_PROXY;
 if (trustProxy) app.set('trust proxy', /^\d+$/.test(trustProxy) ? Number(trustProxy) : trustProxy);
-app.use(cors({ origin: process.env.FRONTEND_URL!.split(',').map((s) => s.trim()), credentials: true }));
+// Exact origins only: "https://site.app/" would never match a browser's Origin header, so trailing slashes go.
+app.use(cors({ origin: process.env.FRONTEND_URL!.split(',').map((s) => s.trim().replace(/\/+$/, '')), credentials: true }));
 
 // Must come before express.json(): the HMAC is computed over the exact raw bytes.
 app.post('/api/webhooks/razorpay', express.raw({ type: 'application/json' }), razorpayWebhook);
@@ -73,6 +75,7 @@ const server = app.listen(port, () => console.log(`Wabi-Sabi API listening on :$
 
 const shutdown = (signal: string) => {
   console.log(`${signal} received, shutting down`);
+  closeLiveStreams(); // open streams would hold server.close() until the 10s force-exit
   server.close(() => {
     disconnectDB().finally(() => process.exit(0));
   });
