@@ -18,6 +18,9 @@ const passTierSchema = new Schema(
     seatCap: { type: Number, required: true, min: 0 },
     perks: { type: [perkSchema], default: [] },
     active: { type: Boolean, default: true },
+    maxSeatsPerBooking: { type: Number, default: 5, min: 1, max: 50 },
+    // Bumped by every booking that takes seats from this tier (see holdSeats). Tiers from before it have none.
+    rev: { type: Number, default: 0 },
   },
   { timestamps: true },
 );
@@ -43,5 +46,7 @@ export async function seedPassTiers() {
       { $set: { perks: upgradePerks(tierId, t.perks ?? []), tagline: t.tagline ?? DEFAULT_PASSES[tierId].tagline } },
     );
   }
+  // Tiers saved before the per-booking limit had none: give them the old fixed limit, 5.
+  await PassTier.updateMany({ maxSeatsPerBooking: { $exists: false } }, { $set: { maxSeatsPerBooking: 5 } });
   return result;
 }

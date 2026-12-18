@@ -1,7 +1,7 @@
 import type { Request, Response } from 'express';
 import { z } from 'zod';
 import { PASS_TIERS } from '../config/passes.js';
-import { Booking, PAYMENT_STATUSES, markPaid as recordPayment, seatsTakenByTier } from '../models/Booking.js';
+import { Booking, PAYMENT_STATUSES, livePasses, markPaid as recordPayment, seatsTakenByTier } from '../models/Booking.js';
 import { PassTier } from '../models/PassTier.js';
 import { broadcastLiveEvent } from '../lib/liveEvents.js';
 
@@ -158,6 +158,7 @@ export async function listAllPasses(_req: Request, res: Response) {
       tagline: t.tagline,
       priceInr: t.priceInr,
       seatCap: t.seatCap,
+      maxSeatsPerBooking: t.maxSeatsPerBooking,
       perks: t.perks,
       active: t.active,
       seatsTaken: taken[t.tierId] ?? 0,
@@ -183,6 +184,7 @@ export const passUpdate = z
     tagline: z.string().trim().max(80),
     priceInr: z.number().int().min(1),
     seatCap: z.number().int().min(0),
+    maxSeatsPerBooking: z.number().int().min(1).max(50),
     // No perks at all is fine. Blank rows are dropped rather than refused.
     perks: z
       .array(perkInput)
@@ -205,8 +207,10 @@ export async function updatePass(req: Request, res: Response) {
     }
   }
   // Existing bookings keep their price snapshot; only new orders see the change.
-  const tier = await PassTier.findOneAndUpdate({ tierId }, { $set: update }, { returnDocument: 'after', runValidators: true }).lean();
+  // The rev bump sends a checkout that read the tier before this edit back to read it again (see holdSeats).
+  const tier = await PassTier.findOneAndUpdate({ tierId }, { $set: update, $inc: { rev: 1 } }, { returnDocument: 'after', runValidators: true }).lean();
   if (!tier) return res.status(404).json({ error: 'Pass tier not found (run npm run seed)' });
-  broadcastLiveEvent('both', 'passes:updated');
+  broadcastLiveEvent('admin', 'passes:updated');
+  livePasses.changed();
   res.json({ pass: tier });
 }
