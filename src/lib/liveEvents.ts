@@ -1,13 +1,14 @@
 import type { Request, Response } from 'express';
+import { createHash } from 'node:crypto';
 
-// Server-Sent Events. The visitors' stream carries the public pass list itself (see liveState), read once per
+// Server-Sent Events. The visitors' stream carries the public pass list and menu themselves (see liveState), read once per
 // burst of changes however many tabs are open. The organizers' stream carries bare "something changed"
 // signals: each screen refetches through its authorized endpoint, so no booking data rides a stream that
 // outlived its session.
 // ponytail: in-memory, so one server process. Running several instances needs Redis pub/sub between them.
 
 type Channel = 'public' | 'admin';
-export type LiveEvent = 'passes:updated' | 'bookings:updated' | 'checkin:updated';
+export type LiveEvent = 'passes:updated' | 'food:updated' | 'bookings:updated' | 'checkin:updated';
 
 const clients: Record<Channel, Set<Response>> = { public: new Set(), admin: new Set() };
 const MAX_PUBLIC = 2000; // anyone can open one; past this, new visitors just miss live updates (503, no retry)
@@ -38,8 +39,8 @@ function send(res: Response, chunk: string) {
   drop(res);
 }
 
-/** GET handler for one channel (admin's is mounted behind adminAuth). `state` is sent to each new connection. */
-export const liveStream = (channel: Channel, state?: LiveState) => (req: Request, res: Response) => {
+/** GET handler for one channel (admin's is mounted behind adminAuth). Each of `states` is sent to each new connection. */
+export const liveStream = (channel: Channel, ...states: LiveState[]) => (req: Request, res: Response) => {
   if (channel === 'public' && clients.public.size >= MAX_PUBLIC) {
     res.status(503).json({ error: 'Live updates are busy right now' });
     return;
@@ -54,8 +55,11 @@ export const liveStream = (channel: Channel, state?: LiveState) => (req: Request
   clients[channel].add(res);
   res.on('error', () => drop(res));
   req.on('close', () => drop(res));
-  state?.sendTo(res);
+  for (const state of states) state.sendTo(res);
 };
+
+/** Anyone on either stream: work done only to tell them can be skipped when this is false. */
+export const listening = () => clients.public.size + clients.admin.size > 0;
 
 /** `data` null is a bare signal: the screen refetches. */
 export function broadcastLiveEvent(channel: Channel | 'both', event: LiveEvent, data: unknown = null) {
@@ -64,6 +68,12 @@ export function broadcastLiveEvent(channel: Channel | 'both', event: LiveEvent, 
     for (const res of clients[c]) send(res, message);
   }
 }
+
+/**
+ * A pass's name on the visitors' stream: a hash of its QR secret, so only a page that holds the pass (its receipt
+ * carries the same key) can tell which one a check-in was. Says nothing about who.
+ */
+export const passKey = (qrToken: string) => createHash('sha256').update(qrToken).digest('hex').slice(0, 32);
 
 export type LiveState = ReturnType<typeof liveState>;
 

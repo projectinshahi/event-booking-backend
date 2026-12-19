@@ -1,5 +1,5 @@
 import type { Request, Response } from 'express';
-import { verifySignature } from '../config/razorpay.js';
+import { razorpay, verifySignature } from '../config/razorpay.js';
 import { Booking, bookingsChanged, markBookingPaid } from '../models/Booking.js';
 import { WebhookLog } from '../models/WebhookLog.js';
 
@@ -20,12 +20,22 @@ export async function razorpayWebhook(req: Request, res: Response) {
   if (payment?.order_id) {
     switch (event.event) {
       case 'payment.captured':
-      case 'order.paid':
-        await markBookingPaid(payment.order_id, Number(payment.amount), {
+      case 'order.paid': {
+        const settled = await markBookingPaid(String(payment.order_id), Number(payment.amount), {
           razorpayPaymentId: payment.id,
           paymentMethod: payment.method,
         });
+        // A desk checkout released (the guest switched to cash) before this payment came in: there's no booking to
+        // admit, so the money goes back. Once, on the capture (order.paid follows for the same payment). Only a desk
+        // order carries source 'desk', so another app's order on the same Razorpay account is left alone.
+        if (event.event === 'payment.captured' && settled === null && !(await Booking.exists({ razorpayOrderId: payment.order_id }))) {
+          const order = await razorpay().orders.fetch(payment.order_id);
+          if (order.notes?.source === 'desk') {
+            await razorpay().payments.refund(payment.id, { amount: Number(payment.amount), notes: { bookingCode: String(order.notes.bookingCode), reason: 'Released at the desk' } });
+          }
+        }
         break;
+      }
       case 'payment.failed': {
         // Only a pending booking can fail; a later successful retry on the same order still flips it to paid.
         const failed = await Booking.updateOne(

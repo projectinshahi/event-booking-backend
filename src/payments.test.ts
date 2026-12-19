@@ -26,3 +26,19 @@ test('Indian mobile numbers normalize to +91XXXXXXXXXX', () => {
     assert.equal(indianMobile.safeParse(bad).success, false, bad);
   }
 });
+
+test('an order takes only food ids and quantities, each item once', async () => {
+  const { createOrderSchema } = await import('./controllers/bookingController.js');
+  const base = { fullName: 'Asha', phone: '9876543210', email: 'a@example.com', emailVerificationToken: 't', passTier: 'normal' };
+  const id = 'a'.repeat(24);
+  assert.deepEqual(createOrderSchema.parse(base).foodItems, []);
+  assert.equal(createOrderSchema.parse({ ...base, foodItems: [{ foodItemId: id, quantity: 2 }] }).foodItems[0].quantity, 2);
+  for (const foodItems of [
+    [{ foodItemId: id, quantity: 0 }],
+    [{ foodItemId: id, quantity: 1, priceInr: 1 }], // a price from the client is refused, not used
+    [{ foodItemId: 'nope', quantity: 1 }],
+    [{ foodItemId: id, quantity: 1 }, { foodItemId: id.toUpperCase(), quantity: 1 }],
+  ]) assert.equal(createOrderSchema.safeParse({ ...base, foodItems }).success, false, JSON.stringify(foodItems));
+  // Cash is the admin desk's: a public order naming it is refused outright.
+  assert.match(String(createOrderSchema.safeParse({ ...base, paymentMethod: 'cash' }).error), /Unrecognized key.*paymentMethod/);
+});

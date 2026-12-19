@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { DEFAULT_PASSES, upgradePerks } from './config/passes.js';
+import { ticketTier } from './models/Booking.js';
 
 test('old string perks get icons; untouched seed placeholders become the published perks', () => {
   assert.deepEqual(upgradePerks('normal', ['Full-day workshop access', 'Workshop materials', 'Tea & snacks']), DEFAULT_PASSES.normal.perks);
@@ -11,6 +12,13 @@ test('old string perks get icons; untouched seed placeholders become the publish
   const done = [{ icon: 'gift', text: 'Keepsake' }];
   assert.deepEqual(upgradePerks('standard', done), done);
   assert.deepEqual(upgradePerks('standard', []), []);
+});
+
+test('one ticket: the tier on sale (cheapest first), else the one saved last', () => {
+  const t = (tierId: string, active: boolean, at: number) => ({ tierId, active, updatedAt: new Date(at) });
+  assert.equal(ticketTier([t('normal', false, 1), t('standard', true, 0), t('premium', true, 2)])?.tierId, 'standard');
+  assert.equal(ticketTier([t('normal', false, 1), t('standard', false, 3), t('premium', false, 2)])?.tierId, 'standard');
+  assert.equal(ticketTier([]), undefined);
 });
 
 test('pass update: no perks is fine, icons are optional, blank rows are dropped', async () => {

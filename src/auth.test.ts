@@ -115,6 +115,22 @@ test('emails: pass link carries the QR token; OTP email has subject, light-only 
     await sendPassEmail({ ...pass, qrToken: null });
     assert.ok(JSON.parse(sent).html.includes('href="https://wabisabi.in/my-pass"'), 'no token: falls back to /my-pass');
     assert.equal(JSON.parse(sent).text, undefined, 'pass email is html only');
+    assert.equal(JSON.parse(sent).attachments, undefined, 'no passes, no images');
+
+    // One QR per seat, numbered, as inline images the html points at.
+    const passes = [1, 2, 3].map((i) => ({ passCode: `WS-DEC24-AB12CD-${i}`, seatIndex: i, qrToken: String(i).repeat(32) }));
+    await sendPassEmail({ ...pass, seats: 3, qrToken: 'f00d', passes, foodItems: [{ name: 'Masala Chai', quantity: 2 }], foodTotalInr: 120 });
+    const mail = JSON.parse(sent);
+    assert.equal(mail.subject, 'Your Wabi-Sabi passes (3): WS-DEC24-AB12CD');
+    assert.deepEqual(mail.attachments.map((x: { content_id: string }) => x.content_id), ['pass-1', 'pass-2', 'pass-3']);
+    const pngs = mail.attachments.map((x: { content: string }) => Buffer.from(x.content, 'base64'));
+    assert.ok(pngs.every((png: Buffer) => png.subarray(1, 4).toString() === 'PNG'), 'real PNGs');
+    assert.equal(new Set(pngs.map((png: Buffer) => png.toString('base64'))).size, 3, 'three different QR codes');
+    for (const i of [1, 2, 3]) {
+      assert.ok(mail.html.includes(`PASS ${i} OF 3`) && mail.html.includes(`src="cid:pass-${i}"`) && mail.html.includes(`WS-DEC24-AB12CD-${i}`), `pass ${i}`);
+    }
+    assert.ok(mail.html.includes('2× Masala Chai'), 'food summary');
+    assert.ok(!mail.html.includes('1'.repeat(32)), 'QR tokens only inside the images');
 
     const { sendOtpEmail } = await import('./config/email.js');
     await sendOtpEmail('asha@x.in', '048213');

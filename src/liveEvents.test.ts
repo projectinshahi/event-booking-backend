@@ -12,7 +12,7 @@ function connect(channel: 'public' | 'admin', state?: LiveState) {
   res.write = (chunk: string) => ((res.out += chunk), true);
   res.end = () => (res.ended = res.writableEnded = true);
   res.destroy = () => (res.destroyed = true);
-  liveStream(channel, state)(req as unknown as Request, res as unknown as Response);
+  liveStream(channel, ...(state ? [state] : []))(req as unknown as Request, res as unknown as Response);
   const frames = () => [...res.out.matchAll(/id: (\d+)\nevent: (\S+)\ndata: (.*)\n\n/g)].map(([, id, event, data]) => ({ id: Number(id), event, data: JSON.parse(data) }));
   return { req, res, frames, got: (e: string) => frames().some((f) => f.event === e) };
 }
@@ -25,7 +25,7 @@ test('live events: each channel gets only its own events, closed streams drop ou
   assert.ok(visitor.res.out.startsWith('retry: 3000\n\n'));
 
   broadcastLiveEvent('admin', 'checkin:updated');
-  assert.ok(organizer.got('checkin:updated') && !visitor.got('checkin:updated'), 'check-ins stay on the admin channel');
+  assert.ok(organizer.got('checkin:updated') && !visitor.got('checkin:updated'), 'admin events stay on the admin channel');
   assert.equal(organizer.frames()[0].data, null, 'admin events are bare signals');
 
   broadcastLiveEvent('both', 'passes:updated');

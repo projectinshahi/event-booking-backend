@@ -5,6 +5,7 @@ import { ZodError } from 'zod';
 import { connectDB, disconnectDB } from './config/db.js';
 import { closeLiveStreams } from './lib/liveEvents.js';
 import { razorpayWebhook } from './controllers/webhookController.js';
+import { backfillPasses } from './models/Booking.js';
 import { seedPassTiers } from './models/PassTier.js';
 import bookingRoutes from './routes/bookingRoutes.js';
 import adminRoutes from './routes/adminRoutes.js';
@@ -70,6 +71,10 @@ app.use(errorHandler);
 
 await connectDB();
 await seedPassTiers(); // no-op once tiers exist
+const backfill = () => backfillPasses().then((n) => n && console.log(`Gave ${n} older paid bookings their per-seat passes`));
+await backfill();
+// ponytail: once more after a deploy's overlap, for payments the old instance settled without passes; drop after the event.
+setTimeout(() => backfill().catch(console.error), 120_000).unref();
 const port = Number(process.env.PORT) || 4000;
 const server = app.listen(port, () => console.log(`Wabi-Sabi API listening on :${port}`));
 

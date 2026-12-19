@@ -3,6 +3,7 @@ import { timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import { EVENT, PASS_TIERS } from '../config/passes.js';
 import { razorpay, verifySignature } from '../config/razorpay.js';
+import { passKey } from '../lib/liveEvents.js';
 import { emailField, verifiedEmail } from './otpController.js';
 import { adminFrom } from '../middleware/adminAuth.js';
 import { attendeeFrom, startAttendeeSession } from '../middleware/attendeeAuth.js';
@@ -13,6 +14,7 @@ import {
   bookingsChanged,
   holdSeats,
   markBookingPaid,
+  publicFood,
   publicPasses,
   seatsLeft,
   type BookingDoc,
@@ -24,24 +26,43 @@ export const indianMobile = z
   .transform((s) => '+91' + s.replace(/\D/g, '').replace(/^(91|0)(?=\d{10}$)/, ''))
   .pipe(z.string().regex(/^\+91[6-9]\d{9}$/, 'Enter a valid 10-digit Indian mobile number'));
 
-export const createOrderSchema = z.object({
-  fullName: z.string().trim().min(2).max(100),
-  phone: indianMobile,
-  email: emailField,
-  /** From POST /api/bookings/verify-otp; must vouch for this same email. */
-  emailVerificationToken: z.string('Verify your email first').min(1, 'Verify your email first'),
-  passTier: z.enum(PASS_TIERS),
-  seats: z.coerce.number().int().min(1).max(50).default(1), // and the tier's own limit, checked in holdSeats
-  focusArea: z.enum(FOCUS_AREAS).default('General'),
-  paymentMode: z.enum(PAYMENT_MODES).default('razorpay'),
-});
+/** Why `seats` didn't fit: over the per-booking limit, or not that many left. Guests see it, so no tier name. */
+export const seatsProblem = (tier: { maxSeatsPerBooking: number }, seats: number, seatsRemaining: number) =>
+  seats > tier.maxSeatsPerBooking && seats <= seatsRemaining
+    ? `You can book up to ${tier.maxSeatsPerBooking} ${tier.maxSeatsPerBooking === 1 ? 'seat' : 'seats'} at a time`
+    : seatsRemaining
+      ? `Only ${seatsRemaining} ${seatsRemaining === 1 ? 'seat is' : 'seats are'} left`
+      : 'All seats are sold out';
 
-const verifyPaymentSchema = z.object({
-  bookingCode: z.string().trim().toUpperCase().min(1),
+// Strict: anything else (a paymentMethod: 'cash', a client price) is a 400, not silently dropped. Cash is for the
+// admin's desk tickets only (adminController's ticket schema).
+export const createOrderSchema = z
+  .object({
+    fullName: z.string().trim().min(2).max(100),
+    phone: indianMobile,
+    email: emailField,
+    /** From POST /api/bookings/verify-otp; must vouch for this same email. */
+    emailVerificationToken: z.string('Verify your email first').min(1, 'Verify your email first'),
+    passTier: z.enum(PASS_TIERS),
+    seats: z.coerce.number().int().min(1).max(50).default(1), // and the tier's own limit, checked in holdSeats
+    focusArea: z.enum(FOCUS_AREAS).default('General'),
+    paymentMode: z.enum(PAYMENT_MODES).default('razorpay'),
+    /** Optional pre-order. Prices, totals and stock are the server's: only ids and quantities are taken from here. */
+    foodItems: z
+      .array(z.object({ foodItemId: z.string().regex(/^[a-f\d]{24}$/i, 'Unknown food item'), quantity: z.number().int().min(1).max(50) }).strict())
+      .max(30)
+      .refine((lines) => new Set(lines.map((l) => l.foodItemId.toLowerCase())).size === lines.length, 'Each food item once, with its quantity')
+      .default([]),
+  })
+  .strict();
+
+/** What Razorpay Checkout's handler gets back for a paid order, as the browser forwards it. */
+export const checkoutAnswer = z.object({
   razorpayOrderId: z.string().min(1),
   razorpayPaymentId: z.string().min(1),
   razorpaySignature: z.string().min(1),
 });
+const verifyPaymentSchema = checkoutAnswer.extend({ bookingCode: z.string().trim().toUpperCase().min(1) });
 
 export function toReceipt(b: BookingDoc) {
   return {
@@ -53,6 +74,9 @@ export function toReceipt(b: BookingDoc) {
     passName: b.passName,
     seats: b.seats,
     unitPriceInr: b.unitPriceInr,
+    seatTotalInr: b.unitPriceInr * b.seats,
+    foodItems: (b.foodItems ?? []).map((f) => ({ name: f.name, priceInr: f.priceInr, quantity: f.quantity })),
+    foodTotalInr: b.foodTotalInr ?? 0,
     totalAmountInr: b.totalAmountInr,
     focusArea: b.focusArea,
     paymentMode: b.paymentMode,
@@ -60,9 +84,19 @@ export function toReceipt(b: BookingDoc) {
     paymentMethod: b.paymentMethod ?? null,
     razorpayPaymentId: b.razorpayPaymentId ?? null,
     paidAt: b.paidAt ?? null,
-    // The pass's QR payload. Whoever holds the booking code already holds the pass; check-in is one-time.
-    qrToken: b.paymentStatus === 'paid' ? (b.qrToken ?? null) : null,
-    checkedIn: b.checkedIn,
+    // One per seat, each with its own QR (JSON {bookingCode, qrToken}) and check-in. Only the buyer sees this
+    // receipt (see canViewBooking), and forwards single passes to friends. `key` names the pass on the live stream.
+    passes:
+      b.paymentStatus === 'paid'
+        ? b.passes.map((p) => ({
+            passCode: p.passCode,
+            seatIndex: p.seatIndex,
+            qrToken: p.qrToken,
+            key: passKey(p.qrToken),
+            checkedIn: p.checkedIn,
+            checkedInAt: p.checkedInAt ?? null,
+          }))
+        : [],
     event: EVENT,
   };
 }
@@ -76,23 +110,16 @@ export async function listPasses(_req: Request, res: Response) {
 }
 
 export async function createOrder(req: Request, res: Response) {
-  const { emailVerificationToken, ...input } = createOrderSchema.parse(req.body);
+  const { emailVerificationToken, foodItems, ...input } = createOrderSchema.parse(req.body);
   if (verifiedEmail(emailVerificationToken) !== input.email) {
     return res.status(401).json({ error: 'Please verify your email again before paying', emailUnverified: true });
   }
 
   // Saved (and its seats held) only if they're still free, even against simultaneous checkouts.
-  const { tier, seatsRemaining, booking } = await holdSeats({ ...input, emailVerified: true });
+  const { tier, seatsRemaining, booking, problem } = await holdSeats({ ...input, emailVerified: true }, foodItems);
   if (!tier) return res.status(404).json({ error: 'This pass is not available' });
-  if (!booking) {
-    const error =
-      input.seats > tier.maxSeatsPerBooking && input.seats <= seatsRemaining
-        ? `You can book up to ${tier.maxSeatsPerBooking} ${tier.maxSeatsPerBooking === 1 ? 'seat' : 'seats'} of ${tier.name} at a time`
-        : seatsRemaining
-          ? `Only ${seatsRemaining} ${seatsRemaining === 1 ? 'seat is' : 'seats are'} left for ${tier.name}`
-          : `${tier.name} is sold out`;
-    return res.status(409).json({ error, seatsRemaining });
-  }
+  if (problem) return res.status(409).json({ error: problem, seatsRemaining, ...(await publicFood()) }); // the fresh menu
+  if (!booking) return res.status(409).json({ error: seatsProblem(tier, input.seats, seatsRemaining), seatsRemaining });
   bookingsChanged(); // its seats are held: until the venue, or for the checkout
 
   if (input.paymentMode === 'pay_at_venue') {
@@ -100,7 +127,8 @@ export async function createOrder(req: Request, res: Response) {
       `Hi! I've reserved a seat for the ${EVENT.name} (${EVENT.date}, ${EVENT.venue}).`,
       `Booking: ${booking.bookingCode}`,
       `Name: ${booking.fullName}`,
-      `Pass: ${booking.passName} x ${booking.seats}`,
+      `Seats: ${booking.seats}`,
+      ...(booking.foodItems.length ? [`Food: ${booking.foodItems.map((f) => `${f.quantity}x ${f.name}`).join(', ')}`] : []),
       `Amount: ₹${booking.totalAmountInr}`,
     ].join('\n');
     const number = (process.env.ORGANIZER_WHATSAPP ?? '').replace(/\D/g, '');
@@ -141,49 +169,54 @@ export async function createOrder(req: Request, res: Response) {
 /** The checkout's seat hold ran out before the payment came through, and the seats went meanwhile. */
 const refundedSoldOut = async (res: Response, b: BookingDoc) =>
   res.status(409).json({
-    error: `${b.passName} sold out before your payment came through, so we've refunded it in full. It reaches your account in 5-7 working days.`,
+    error: "The last seats went before your payment came through, so we've refunded it in full. It reaches your account in 5-7 working days.",
     seatsRemaining: await seatsLeft(b.passTier),
     refunded: true,
   });
 
-export async function verifyPayment(req: Request, res: Response) {
-  const { bookingCode, razorpayOrderId, razorpayPaymentId, razorpaySignature } = verifyPaymentSchema.parse(req.body);
+type BookingRow = InstanceType<typeof Booking>;
 
-  const booking = await Booking.findOne({ bookingCode, razorpayOrderId });
-  if (!booking) return res.status(404).json({ error: 'Booking not found for this order' });
-
-  if (!verifySignature(`${razorpayOrderId}|${razorpayPaymentId}`, razorpaySignature, process.env.RAZORPAY_KEY_SECRET!)) {
-    return res.status(400).json({ error: 'Invalid payment signature' });
+/**
+ * Checkout's signed answer for a booking's order, from the public page or the desk: the signature (HMAC of
+ * "order|payment" with the key secret), then the payment itself at Razorpay (this order, INR, the exact total, not
+ * failed), then markBookingPaid's rules. Already settled (the webhook got there first) skips to the answer. The
+ * booking as it stands after (paid, or refunded when the seats went while its hold had lapsed), or why not.
+ */
+export async function settleCheckout(booking: BookingRow, s: z.infer<typeof checkoutAnswer>) {
+  if (!verifySignature(`${s.razorpayOrderId}|${s.razorpayPaymentId}`, s.razorpaySignature, process.env.RAZORPAY_KEY_SECRET!)) {
+    return { error: 'Invalid payment signature' };
   }
-  if (booking.paymentStatus === 'paid') {
-    startAttendeeSession(res, booking.email, booking.bookingCode); // webhook got there first
-    return res.json({ receipt: toReceipt(booking) });
-  }
-  if (booking.paymentStatus === 'refunded') return refundedSoldOut(res, booking);
-
-  const payment = await razorpay().payments.fetch(razorpayPaymentId);
+  if (booking.paymentStatus === 'paid' || booking.paymentStatus === 'refunded') return { booking };
+  const payment = await razorpay().payments.fetch(s.razorpayPaymentId);
   const amountPaise = Number(payment.amount);
   if (
-    payment.order_id !== razorpayOrderId ||
+    payment.order_id !== s.razorpayOrderId ||
     payment.currency !== 'INR' ||
     amountPaise !== booking.totalAmountInr * 100 ||
     !['captured', 'authorized'].includes(payment.status)
   ) {
-    return res.status(400).json({ error: 'Payment does not match this booking', paymentStatus: payment.status });
+    return { error: 'Payment does not match this booking', paymentStatus: payment.status };
   }
-
-  const settled = await markBookingPaid(razorpayOrderId, amountPaise, {
-    razorpayPaymentId,
-    razorpaySignature,
+  await markBookingPaid(s.razorpayOrderId, amountPaise, {
+    razorpayPaymentId: s.razorpayPaymentId,
+    razorpaySignature: s.razorpaySignature,
     paymentMethod: payment.method,
   });
-  // null: a concurrent webhook settled it first, as paid or refunded.
-  const paid = settled === 'refunded' ? null : (settled ?? (await Booking.findById(booking._id)));
-  if (paid?.paymentStatus !== 'paid') return refundedSoldOut(res, booking);
+  return { booking: (await Booking.findById(booking._id))! }; // paid, refunded, or settled meanwhile by the webhook
+}
+
+export async function verifyPayment(req: Request, res: Response) {
+  const { bookingCode, ...answer } = verifyPaymentSchema.parse(req.body);
+  const booking = await Booking.findOne({ bookingCode, razorpayOrderId: answer.razorpayOrderId });
+  if (!booking) return res.status(404).json({ error: 'Booking not found for this order' });
+
+  const settled = await settleCheckout(booking, answer);
+  if ('error' in settled) return res.status(400).json(settled);
+  if (settled.booking.paymentStatus !== 'paid') return refundedSoldOut(res, booking);
 
   // This browser just paid: log it into /my-pass (the email was proven by OTP before the order existed).
   startAttendeeSession(res, booking.email, booking.bookingCode);
-  res.json({ receipt: toReceipt(paid) });
+  res.json({ receipt: toReceipt(settled.booking) });
 }
 
 /**
